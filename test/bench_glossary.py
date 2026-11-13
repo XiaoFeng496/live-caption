@@ -7,6 +7,9 @@
 用法: python bench_glossary.py
 """
 import ast, importlib.util, os, re, sys, json, time, subprocess, statistics
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from corpus_bridge import CORPUS_PY as _CORPUS_PY  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -34,25 +37,15 @@ def extract(path, names):
     return out
 
 
-TBL = [
-    ("rack", "床"),
-    ("doped up", "被灌药"),
-    ("blood money", "血汗钱"),
-    ("再来週", "下下周"),
-    ("先月末", "上个月底"),
-]
+# 语料单一来源：工作区 corpus/translation_corpus.py（本目录不再内嵌副本）
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from corpus_bridge import GLOSSARY_TBL, GLOSSARY_TARGETS  # noqa: E402
+TBL = GLOSSARY_TBL
+
 
 # (标签, 原文, 期望出现, 期望不出现)
-TARGETS = [
-    ("rack", "I got the pills, Amanda. Jesus! I don't know how you get out of the "
-             "fucking rack in the morning. They got you doped up like a depressed elephant.",
-     "床", "架子"),
-    ("再来週", "再来週の打ち合わせは中止になった", "下下周", ""),
-    ("先月末", "先月末に契約が切れた", "上个月底", ""),
-    ("blood money", "Remember, baby, you're spending blood money.", "血汗钱", ""),
-    # 不含任何术语的干扰句：不该被注入，也不该退化
-    ("干扰-无命中", "I need to track the package before noon.", "包裹|快递", ""),
-]
+TARGETS = GLOSSARY_TARGETS
 
 
 def unit_tests():
@@ -86,8 +79,8 @@ def main():
         print("命中逻辑有问题，先停下。")
         return
 
-    EN = extract(os.path.join(HERE, "bench_en.py"), {"EN", "JA"})
-    EN, JA = EN["EN"], EN["JA"]
+    EN = extract(_CORPUS_PY, {"EN_LEGACY37", "JA"})
+    EN, JA = EN["EN_LEGACY37"], EN["JA"]
 
     print("=" * 90)
     print("2) 目标句：无术语表 vs 有术语表（Hy-MT2-1.8B + v3）")

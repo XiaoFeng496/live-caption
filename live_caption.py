@@ -1055,12 +1055,13 @@ def _untranslated(zh, src):
 
 
 class Translator:
-    """本地 llama.cpp 小模型做翻译：独立 server、独立进程、零费用、离线。
-    走 OpenAI 兼容的 /v1/chat/completions，关掉 thinking 以降低延迟。"""
+    """翻译器：默认启动本地 llama.cpp 小模型（独立 server、独立进程、零费用、离线）；
+    传 remote= 时改为直连在线 OpenAI 兼容端点（不占显存、不走代理、句子会离开本机）。
+    两条路都走 /v1/chat/completions，共享术语表、上下文与清洗逻辑。"""
 
     def __init__(self, server_exe, model, port=8802, ctx=2048, use_context=True,
                  timeout=20.0, sys_prompt=TR_SYS, max_tokens=100, style="qwen",
-                 glossary=None):
+                 glossary=None, remote=None):
         import subprocess, urllib.request, socket
         self.urllib = urllib.request
         # 本地请求一律直连：系统装了 HTTP 代理时 proxy_bypass('127.0.0.1') 仍为 False，
@@ -1082,14 +1083,35 @@ class Translator:
         #      延迟中位 112ms → 120ms（system 前缀变化只重算那几十个 token）。
         #   ③ Hy-MT2 官方模板不吃任何附加信息，保持不带。
         self.use_context = use_context
-        self.multiturn = use_context and style == "qwen"
+        # 远程 Index（9B/35B-A3B）不能用「把上文拼进 user prompt」那套：实测 2B 14/20、
+        # 9B 8/20、35B 5/20 会把上文原样复述出来；改多轮 messages 后三档都是 0/20。
+        # 本地 llama 上的 index 仍保持官方的单条 user（那边多轮没测过，不动）。
+        self.multiturn = use_context and (style == "qwen" or (remote is not None and style == "index"))
         self.use_sys_ctx = use_context and style in ("v1", "v2", "v3")
         self.sys_prompt = sys_prompt
         self.max_tokens = max_tokens
+        # 额外采样参数，默认空 = 纯贪心（temperature 0）。只给对照实验用，
+        # 例如官方给 Hy-MT2 的推荐值 {"temperature":0.7,"top_p":0.6,"top_k":20,"repeat_penalty":1.05}。
+        self.sampling = {}
         self.timeout = timeout
         self.prev = None
         self.hist = []          # 最近两句 (原文, 译文)，给 system 版上下文用
         self.proc = None
+        self.remote = remote
+        self.model_name = None
+
+        if remote is not None:
+            # 在线后端：不起进程、不探端口。直连（下面 op 已禁用系统代理）——
+            # 本机装了 HTTP 代理时，走代理会让每句多一跳，代理没起来更是直接失败。
+            url = (remote.get("url") or "").rstrip("/")
+            if url.endswith("/v1"):
+                url = url[:-3]
+            self.url = url
+            self.model_name = remote["model"]
+            self.ua = remote.get("ua") or "Index-Translate-Client/1.0"
+            self.api_key = remote.get("key") or ""
+            self.timeout = remote.get("timeout") or timeout
+            return
 
         existing = self._probe(f"http://127.0.0.1:{port}", model)
         if existing == "same":
@@ -1158,9 +1180,23 @@ class Translator:
                 else:
                     src = src.replace(s, d)
         if self.style == "index":
-            # 单条 user、无 system、无历史。加任何附加文本都会被当正文处理（实测会复读）。
+            # 官方模板是单条 user、无 system、无历史。加任何附加文本都会被当正文处理（实测会复读）。
+            # 唯一的例外是**多轮 messages**：user=历史原文（同样套模板）+ assistant=历史译文，
+            # 最后再追加当前句。三条路实测（用户 20 条真实字幕，复述上文的条数）：
+            #   拼进 user prompt  2B 14/20、9B 8/20、35B 5/20 —— 不可用；
+            #   多轮 messages     2B/9B/35B 均 0/20，且上下文确实生效（G2 补出 "with those people"、
+            #                     V4 从「彻底完蛋了」纠正成「以后再也不做了」）。
+            # 本地 llama 上的 index 默认走单条 user（multiturn=False）。注意这不是因为本地
+            # 「不能」带上下文：实测本地 2B-Q4 用多轮 messages 同样 0/20 复述，与 API 三档一致。
+            # 保持单条 user 是因为 2B 带上下文的收益不稳（实测 G10 script→处方、V4 完蛋→以后不干
+            # 会变好，但 G2 会退化成「没法搞好关系」，G4a 血汗钱仍救不回来），不如不带。
             # 注意：拉丁词条对它无效（塞不进 system），但中日文词条的预替换照样生效。
-            msgs = [{"role": "user", "content": TR_INDEX.format(src)}]
+            msgs = []
+            if self.multiturn and self.hist:
+                for s, z in self.hist[-2:]:
+                    msgs.append({"role": "user", "content": TR_INDEX.format(s)})
+                    msgs.append({"role": "assistant", "content": z})
+            msgs.append({"role": "user", "content": TR_INDEX.format(src)})
         elif self.style == "hymt2":
             msgs = [{"role": "user", "content": TR_HYMT2.format(src)}]
         else:
@@ -1193,11 +1229,25 @@ class Translator:
                 msgs.append({"role": "assistant", "content": self.prev[1]})
             msgs.append({"role": "user",
                          "content": (TR_WRAP_V1 if styled else TR_WRAP_QWEN).format(src)})
-        body = json.dumps({"messages": msgs, "max_tokens": self.max_tokens, "temperature": 0.0,
-                           "cache_prompt": True,
-                           "chat_template_kwargs": {"enable_thinking": False}}).encode()
-        req = self.urllib.Request(self.url + "/v1/chat/completions", data=body,
-                                  headers={"Content-Type": "application/json"})
+        if self.remote is not None:
+            # 远端只发 OpenAI 标准字段：cache_prompt / chat_template_kwargs 是 llama.cpp 私有扩展，
+            # 发给别的服务端要么被忽略要么被校验拒绝。UA 必须带——默认的 Python-urllib/3.12
+            # 会被 Index 的 WAF 直接返回 412 Precondition Failed。
+            body = json.dumps({"model": self.model_name, "messages": msgs,
+                               "max_tokens": self.max_tokens,
+                               "temperature": 0.0}).encode()
+            headers = {"Content-Type": "application/json", "User-Agent": self.ua}
+            if self.api_key:
+                headers["Authorization"] = "Bearer " + self.api_key
+        else:
+            payload = {"messages": msgs, "max_tokens": self.max_tokens, "temperature": 0.0,
+                       "cache_prompt": True,
+                       "chat_template_kwargs": {"enable_thinking": False}}
+            if self.sampling:
+                payload.update(self.sampling)
+            body = json.dumps(payload).encode()
+            headers = {"Content-Type": "application/json"}
+        req = self.urllib.Request(self.url + "/v1/chat/completions", data=body, headers=headers)
         with self.op.open(req, timeout=self.timeout) as r:
             out = json.loads(r.read().decode())
         zh = _clean_tr(out["choices"][0]["message"]["content"])
@@ -1220,11 +1270,13 @@ class Translator:
         return zh
 
     def warmup(self):
-        """预热一次，免得第一句字幕等模型分配显存"""
+        """预热一次，免得第一句字幕等模型分配显存（在线后端顺带验证连通性）"""
         try:
             self.translate("こんにちは")
-        except Exception:
-            pass
+        except Exception as e:
+            if self.remote is not None:
+                print(f"在线翻译后端不可用：{e!r}\n"
+                      f"  字幕本身不受影响，只是没有译文；检查网络/端点后重启即可。", flush=True)
         self.prev = None
         self.hist = []
 
@@ -1553,10 +1605,35 @@ def run_asr(args, sink, stop, status=None):
     tr = None
     if getattr(args, "translate", False):
         trm = args.tr_model or default_tr_model(here)
-        if not os.path.isfile(trm):
+        api = (getattr(args, "tr_api", None) or "off").strip().lower()
+        if api == "index":
+            # 在线后端：只走 HTTP，不起本地 server、不占显存。ASR 仍在本机。
+            style = args.tr_style if args.tr_style in ("qwen", "hymt2", "v1", "v2", "v3", "index") else "index"
+            gp = args.glossary
+            if gp and not os.path.isfile(gp):
+                alt = os.path.join(here, os.path.basename(gp))
+                if os.path.isfile(alt):
+                    gp = alt
+            gl = load_glossary(gp)
+            if gl:
+                print(f"术语表 {len(gl)} 条（{gp}）", flush=True)
+                print("  提示：在线 index 模板塞不进 system，只能靠预替换："
+                      "人名/单词词条有效，多词短语会被跳过。要完整效果请用本地 --tr-style v3。",
+                      flush=True)
+            if status:
+                status(f"连接在线翻译 {args.tr_api_model} …")
+            print(f"翻译后端：在线 {args.tr_api_model}（{args.tr_api_url}）", flush=True)
+            if args.tr_model or getattr(args, "tr_model_en", None):
+                print("  提示：--tr-model / --tr-model-en 只对本地后端有效，在线模式已忽略。", flush=True)
+            tr = Translator(None, "", use_context=args.tr_context, style=style, glossary=gl,
+                            remote={"url": args.tr_api_url, "model": args.tr_api_model,
+                                    "key": args.tr_api_key, "timeout": args.tr_api_timeout})
+            tr.warmup()
+        elif not os.path.isfile(trm):
             print(f"翻译模型不存在，已跳过翻译：{trm}\n"
                   f"  往 models/ 放一个 gguf 即可，推荐 Hy-MT2-1.8B-Q4_K_M.gguf（1.06GB，日语+通用）：\n"
-                  f"  https://huggingface.co/tencent/HY-MT2.0-1.8B-GGUF\n", flush=True)
+                  f"  https://huggingface.co/tencent/HY-MT2.0-1.8B-GGUF\n"
+                  f"  或者不下载模型，直接走在线：--translate --tr-api index\n", flush=True)
         else:
             if status:
                 status("加载翻译模型 …")
@@ -1610,12 +1687,15 @@ def run_asr(args, sink, stop, status=None):
                     tr_en.warmup()
                     tr = RouterTranslator(tr, tr_en)
 
+        if tr is not None:
             # --tr-pair 靠「上下行必须同一句」工作，临时译文没有配对关系，会让两行错位，所以那边关掉
             sink = TranslateSink(sink, tr, partial_sec=0.0 if args.tr_pair else args.tr_partial)
             if status:
                 status("● 监听中")
             if isinstance(tr, RouterTranslator):
                 print(f"翻译就绪：日语/其它 {tr.ja.url}，英语 {tr.other.url}", flush=True)
+            elif tr.remote is not None:
+                print(f"翻译就绪：在线 {tr.model_name}（{tr.url}）。", flush=True)
             else:
                 print(f"翻译就绪（{tr.url}）。", flush=True)
 
@@ -1926,8 +2006,8 @@ def main():
     ap.add_argument("--srt", default=None, help="追加写入 srt")
     ap.add_argument("--no-partial", action="store_true", help="只输出最终结果")
     ap.add_argument("--translate", action="store_true",
-                    help="实时翻译成中文（本地小模型，免费离线；自动挑 models/ 里存在的那个，"
-                         "优先 Hy-MT2-1.8B）")
+                    help="实时翻译成中文（默认本地小模型，免费离线；自动挑 models/ 里存在的那个，"
+                         "优先 Hy-MT2-1.8B。加 --tr-api index 改走在线免费 API，不需要本地模型）")
     ap.add_argument("--tr-model", default=None,
                     help="翻译模型 gguf 路径（默认按 Hy-MT2-1.8B > Index-Translate-2B > Qwen3.8-4B "
                          "的顺序挑一个 models/ 里存在的；提示词风格按模型名自动选）")
@@ -1942,14 +2022,27 @@ def main():
                          "给了就按句子书写系统分流：含假名走 --tr-model，其余走它。"
                          "两个 server 常驻，切换零延迟，代价是多占一份显存")
     ap.add_argument("--tr-port", type=int, default=8802, help="翻译 server 端口")
+    ap.add_argument("--tr-api", default="off", choices=["off", "index"],
+                    help="翻译后端：off=本地 llama.cpp（默认，离线免费，占显存）；"
+                         "index=B站 Index-Translate 官方免费公网 API（不占显存、需联网，"
+                         "字幕原文会发到对方服务器，敏感内容别用）")
+    ap.add_argument("--tr-api-url", default="https://index-translate.bilibili.com",
+                    help="在线翻译端点（OpenAI 兼容，默认 Index-Translate 官方免费 API）")
+    ap.add_argument("--tr-api-model", default="Index-Translate-9B",
+                    help="在线模型 id（默认 Index-Translate-9B；另有 Index-Translate-2B / "
+                         "Index-Translate-35B-A3B）")
+    ap.add_argument("--tr-api-key", default=None, help="在线翻译 API Key（免费端点不需要）")
+    ap.add_argument("--tr-api-timeout", type=float, default=30.0,
+                    help="在线翻译单句超时秒数（公共端点高峰期会排队，别设太小）")
     ap.add_argument("--glossary", default="glossary.txt",
                     help="术语表文件（默认 glossary.txt，不存在则忽略）。每行「原文=译文」，"
                          "# 开头为注释。只在句子命中该词条时才注入，用来钉住人名/角色名/专有名词"
                          "和固定俚语。只对走 system 的风格（qwen/v1/v2/v3）生效")
     ap.add_argument("--tr-ctx", type=int, default=2048, help="翻译模型上下文长度")
     ap.add_argument("--no-tr-context", dest="tr_context", action="store_false",
-                    help="关闭上下文（默认开：system 里挂最近两句译文，用来对齐术语/人称/语气。"
-                         "关掉省约 20ms，但「血钱→血汗钱」「script→处方」这类依赖上文的地方会退回去）")
+                    help="关闭上下文（默认开：本地风格在 system 里挂最近两句译文，在线 index 则走多轮 "
+                         "messages，用来对齐术语/人称/语气。关掉省约 20ms，但「血钱→血汗钱」"
+                         "「script→处方」这类依赖上文的地方会退回去）")
     ap.add_argument("--tr-pair", action="store_true",
                     help="原文与译文成对冻结：整对等译文好了才一起切换，上下行永远是同一句；"
                          "代价是原文不再逐字实时刷新（默认关闭 = 两行各自独立刷新）")

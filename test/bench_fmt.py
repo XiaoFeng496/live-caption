@@ -29,18 +29,13 @@ FORMATS = {
 
 HDR = "术语表（本句出现下列词时，必须按此译法，优先于以上所有规则）："
 
-CASES = [
-    ("再来週", "再来週の打ち合わせは中止になった", "下下周", ""),
-    ("先月末", "先月末に契約が切れた", "上个月底", ""),
-    ("rack", "They got you doped up like a depressed elephant, and you can't even "
-             "get out of the rack in the morning.", "床", "架子"),
-]
-TERMS = {
-    "再来週": "下下周",
-    "先月末": "上个月底",
-    "rack": "床",
-    "doped up": "被灌药",
-}
+# 语料单一来源：工作区 corpus/translation_corpus.py（本目录不再内嵌副本）
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from corpus_bridge import FMT_CASES, FMT_TERMS  # noqa: E402
+CASES = FMT_CASES
+
+TERMS = FMT_TERMS
 
 KANA = re.compile(r"[\u3040-\u30ff]")
 HANGUL = re.compile(r"[\u1100-\u11ff\uac00-\ud7af]")

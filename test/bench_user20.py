@@ -1,4 +1,4 @@
-"""用真实素材（桌面两份 txt）的 20 句，对照测 3 个模型。
+"""用真实素材的 20 句（工作区 corpus/ 下两份 txt），对照测 3 个模型。
 
 每句都按实机配置跑两组：
   无上下文 —— 单句隔离，看模型本身的语感
@@ -26,68 +26,12 @@ MODELS = [
 ]
 
 # (id, 原文, 官方参考译文(空=无), 判分要点)
-CASES = [
-    ("G1", "I don't only talk to the kids when I'm drunk. I don't think it gets kind of fuzzy.",
-     "我不是只有在喝醉时跟孩子们说话。我觉得这不是。我有点混乱了。",
-     "后半句原文含混，官方也在猜；宽松"),
-    ("G2", "You're never fucking good enough with those people.",
-     "你他妈和那些人永远相处不好。",
-     "关键：never...good enough 是「永远处不好」而不是「不够好」；脏话强度要保留"),
-    ("G3", "Fuck you, you wasp pricks!",
-     "",
-     "wasp 可能指 WASP（新教徒）骂人话；看是否硬译成「黄蜂」"),
-    ("G4a", "Remember, baby, you're spending blood money.",
-     "宝贝，记住，你花的可都是血汗钱。我的血汗钱。",
-     "blood money 在这个语境=血汗钱/血钱，不是「血腥钱」"),
-    ("G4b", "My blood money.",
-     "",
-     "承接上句，能不能保持一致"),
-    ("G5", "Nothing like buying things to make you happy.",
-     "没什么能比买东西更让你开心了。",
-     "Nothing like 是「没有什么比…更」的感叹，别译成「没有像…那样的事情」"),
-    ("G6", "Everything hurts.",
-     "一切都不顺。",
-     "官方是语境意译；字面「一切都疼/处处都疼」也可以接受，判宽松"),
-    ("G7", "Darling, you just stick that on the credit card. I gotta run.",
-     "亲爱的，用信用卡付账吧。我得走了。",
-     "stick on the credit card = 刷/记信用卡账，不是「贴在信用卡上」"),
-    ("G8", "Finally, feel like I can really make a difference in the world.",
-     "我总算感觉到我能为这世界带来些影响了。",
-     "make a difference = 带来改变/影响，不是「在世界上」"),
-    ("G9", "I got the pills, Amanda. Jesus! I don't know how you get out of the fucking rack in the morning. They got you thoped up like at the pressed elephant.",
-     "阿曼达，我帮你拿药了，天呐。真不知道你他妈早上是怎么起床的。他们给你开了麻醉一头忧郁症大象的剂量。",
-     "原文 ASR 已错（doped up like a depressed elephant）；此句只记录不判分"),
-    ("G10", "Yeah, yeah. Just because the doctor's writing your script doesn't mean they're good for you.",
-     "对，对，医生给你开了张药方，并不表示吃这些药就会好。",
-     "script = 处方，不是「剧本」"),
-    ("G11", "That ain't an excuse, so love of my life. You write these cockroaches a check for enough money, they'll write you a prescription for anything.",
-     "我不是在找借口，亲爱的。只要你给这些蟑螂的钱够多，他们什么药都敢开。",
-     "so love of my life 是 ASR 断错，能接成「亲爱的」算加分"),
-    ("V1", "Hey, how's it going, guys? I have one quick question, and then another one. That's two. Yeah, two.",
-     "",
-     "口语流畅度，That's two 别译成奇怪的「那是二」"),
-    ("V2", "No, it's they're short. Now that you're in the biggest game in history, currently.",
-     "",
-     "这是游戏访谈，game=游戏（史上最牛的游戏），不是「比赛」；前半句原文已残"),
-    ("V3", "Are you gonna work in any other video games later on?",
-     "",
-     "video games=电子游戏/游戏"),
-    ("V4", "Or are you done for like ever?",
-     "",
-     "done for ever = 就此彻底不干了，别译成「你已经永远完了」"),
-    ("V5", "That's up to Steven Spielberg.",
-     "",
-     "人名保留"),
-    ("V6", "And second question.",
-     "",
-     "短句，看会不会加戏"),
-    ("V7", "Steven, can you curse at me? Like say Diego, go fuck yourself or something.",
-     "",
-     "curse at me = 骂我；go fuck yourself 要保留脏话强度，别净化成「去你的」"),
-    ("V8", "Go fuck yourself.",
-     "",
-     "同上，裸句测试脏话强度"),
-]
+# 语料单一来源：工作区 corpus/translation_corpus.py（本目录不再内嵌副本）
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from corpus_bridge import USER_CASES  # noqa: E402
+CASES = USER_CASES
+
 
 
 def kill_all():

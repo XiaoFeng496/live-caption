@@ -34,7 +34,7 @@
 - **去复读**：`--context` 会把上一句顺下来并逐轮累积（第 7 段变成前 3 句拼接），改成识别后剥掉与上一句重合的前缀（`_strip_echo`）。
 - **悬浮窗透明度**：原版是 `root.attributes("-alpha", 0.82)`，黑底和字一起变淡，降到 0.5 以下字已经开始发灰、还要跟桌面抢清晰度。现在拆成两层——文字层用 `-transparentcolor` 把底色抠成透明（键色 `#010203`，故意不用纯黑，免得文字抗锯齿边缘被一起抠掉），黑底板是独立窗口，**只有它受 `--alpha` 控制**：Ctrl+滚轮实时调 0~100%（步长 5%，0 = 只留文字、没有黑底），文字本身恒定不透明。
 - **字体渲染**：文字不再交给 Tk 标签画，改用 Pillow 按 `msyhbd.ttc`（粗）/ `msyh.ttc`（常规）渲染成图再贴上去——Tk 标签走 GDI ClearType，字缘是次像素彩色像素，背景被抠掉后这些彩边会裸露成「忽有忽无的伪描边」。Pillow 是灰度 AA + 统一黑色描边（约字号的 4.5%，随机 1~3px），换行也自己按像素宽度算（英文/数字不断词，中文逐字，超行数加省略号）。没装 Pillow 或字体缺失时自动退回原生文字渲染，不会崩。
-- **启动脚本**：原版 `start.bat` / `start-zh.bat` 保留，另加一组 `start-local-*.bat`（中文 / 全语言 / 日语翻译 / 英语翻译 / 日英混合翻译 / 纯 VAD 对照），全部纯 ASCII + CRLF，避免中文 bat 乱码和双击闪退。
+- **启动脚本**：原版 `start.bat` / `start-zh.bat` 保留，另加一组 `start-local-*.bat`（中文 / 全语言 / 日语翻译 / 英语翻译 / 日英混合翻译 / 纯 VAD 对照）和 `start-online-9B.bat`（在线翻译，不占显存），全部纯 ASCII + CRLF，避免中文 bat 乱码和双击闪退。
 
 想回到接近原版的行为：`--seg-mode vad --no-context`，不传 `--translate` 即不翻译。
 
@@ -185,21 +185,40 @@ VAD 逐帧概率中位数只有 0.099，一半以上的帧概率低于 0.1——
 > 偶尔出现的英文意译是语种漂移的副产物，不可控也不完整（`今天也赢点` / `什么什么的？`）。
 > 同一句交给 Hy-MT2-1.8B 是 `嗯。是啊，今天天气也真好。很高兴。`。所以翻译必须独立模型。
 
-两个启动脚本，按你的直播语种挑：
+按你的直播语种挑：
 
 | 场景 | 脚本 | 常驻模型 | 整卡显存（含桌面基线） |
 |---|---|---|---|
 | 日语为主、偶尔英文 | `start-local-日英混合翻译.bat` | Hy-MT2-1.8B + Index-Translate-2B | 7047 MiB（剩 911） |
 | 纯日语 | `start-local-日语翻译.bat` | Hy-MT2-1.8B | 5638 MiB（剩 2320） |
 | 纯英语 | `start-local-英语翻译.bat` | Index-Translate-2B | 5859 MiB（剩 2100） |
+| 显存紧 / 想用更大模型 | `start-online-9B.bat` | 无（在线 Index-Translate-9B） | 约 2693 MiB（只剩 ASR） |
 
 拆分（增量）：ASR 2693 / Hy-MT2-1.8B 1188 / Index-Translate-2B 1409 MiB。
 把英语模型的 ctx 从 2048 降到 512 只省 7 MiB——KV 不是开销大头，别白折腾。
 
 - **日语**：Hy-MT2-1.8B 明显更好（15 句 13 对 vs Index 10 对）。`彼は顔が広い`、`再来週`、`先月末` 这类语用题 Index 会翻错。
 - **英语**：两者关键词命中率同为 94%，但 Index 的习语更地道（`Nothing like…`、`piece of cake`、`arm and a leg`），脏话也不净化。
-- **Index 不能带上下文**：它的训练形状是「单条 user」，塞入任何附加文本都会被当正文复读。所以它的 `--tr-style` 固定 `index`，上下文功能对它无效。
+- **本地 Index 默认不带上下文**：把上文拼进 user prompt 会被当正文复读（本地 2B 11/20、API 2B 14/20、9B 8/20、35B 5/20）。改多轮 `messages` 就没问题（四个配置都是 0/20），但 2B 靠上下文收益不稳——`script→处方`、`done for like ever→以后不干了` 会变好，`good enough with those people` 反而退化成「没法搞好关系」——所以本地仍保持单条 user；在线 9B/35B 则默认多轮。
 - 超过 40 词的长句会明显变慢：Hy 约 290ms、Index 约 340ms、4B 约 600~700ms（短句是 110/115/250ms）。
+
+## 在线翻译（--tr-api index，不占显存）
+
+`start-online-9B.bat` 走 B站官方免费 API（`index-translate.bilibili.com`，OpenAI 兼容、免 Key、无额度承诺）。
+ASR 仍在本机跑 llama.cpp，只有译文这一步走 HTTP，因此翻译侧显存从 1.2~1.4GB 降到 0。
+
+| 模型（同一套语料） | 英语 34 | 日语 15 | 单句延迟 |
+|---|---|---|---|
+| Index-Translate-2B | 33/34 | 11/15 | ~240ms |
+| **Index-Translate-9B**（默认） | **34/34** | **14/15** | **~345ms** |
+| Index-Translate-35B-A3B | 34/34 | 15/15 | ~600ms |
+
+真实字幕 20 条里的 8 个惯用语陷阱（`blood money`、`stick that on the credit card`、`script`、`rack`、`doped up`、`done for like ever`…），带上下文时 9B 8/8、35B 6/8，所以默认给 9B：快 0.25 秒，实战反而更稳。
+
+- **上下文必须走多轮 messages**：`user` = 上一句原文、`assistant` = 上一句译文。把译文拼进 user prompt 会让模型复述上文（20 条里 2B 复述 14 条、9B 8 条、35B 5 条）；多轮三档都是 0 条。
+- **隐私**：每句转写都会发到对方服务器，别用在未公开素材或涉密内容上。
+- **可用性**：免费公共端点，没有配额承诺也没有优先级。挂了只会少一行译文，字幕本身照常工作。
+- 换模型或端点：`--tr-api-model Index-Translate-35B-A3B`、`--tr-api-url`、`--tr-api-key`、`--tr-api-timeout`。
 
 ## 术语表（--glossary）
 
@@ -273,3 +292,18 @@ Built for Chinese first (Qwen3-ASR beats whisper-large-v3 by a wide margin on co
 Options: `--lang zh|ja|en`, `--lang-hint ja`, `--list` / `--device N`, `--console`, `--srt file`, `--font-size`, `--bottom`, `--alpha`, `--silence`, `--max-seg`, `--debug dir`, `--seg-mode both|energy|vad`, `--vad-trust 0.30`, `--energy-mult N`, `--preroll sec`. See the tables above (parameter names are the same). Note: the segmenter is asymmetric by default — speech *onset* is `energy OR Silero VAD` (the old VAD-only gate silently dropped 56 % of the speech on real mixed audio), while the *offset* follows VAD but only when its recent hit rate clears `--vad-trust`, otherwise it falls back to energy. Using energy for the offset glued short utterances into 6-second `--max-seg` blocks.
 
 MIT License.
+
+## 测试语料的位置
+
+翻译评测语料**不在本目录**，单一来源是工作区里的 `corpus/translation_corpus.py`（`EN` / `JA` / `USER20` 等全部用例都在里面）。同目录下还有三份原始素材：`游戏语音翻译测试.txt`、`短视频翻译测试.txt`、`为什么你的 Knowledge 听起来很怪？.srt`（96 句）。
+
+`test/` 下的脚本通过 `test/corpus_bridge.py` 引用，软件目录里不再保存任何语料副本；改语料只需改工作区那一份。
+
+`corpus_bridge.py` 按顺序查找 `LIVE_CAPTION_CORPUS` 环境变量 → 仓库同级 `corpus/` → `~/WorkBuddy/*/corpus/`，仓库里不写死任何本机路径。语料放在别处时指定一下即可：
+
+```bash
+export LIVE_CAPTION_CORPUS=/path/to/corpus
+# Windows PowerShell: $env:LIVE_CAPTION_CORPUS = "D:\path\to\corpus"
+```
+
+仓库外的人要用这些基准脚本，把语料目录放到仓库同级 `corpus/`，或设好上面的环境变量再运行。

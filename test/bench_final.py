@@ -8,6 +8,9 @@
 用法: python bench_final.py
 """
 import ast, importlib.util, os, sys, json, time, subprocess, statistics
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from corpus_bridge import CORPUS_PY as _CORPUS_PY  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -62,9 +65,9 @@ def judge(zh, want, forbid):
 
 
 def main():
-    en = extract(os.path.join(HERE, "bench_en.py"), {"EN", "JA"})
-    EN, JA = en["EN"], en["JA"]
-    u = extract(os.path.join(HERE, "bench_user20.py"), {"CASES"})["CASES"]
+    en = extract(_CORPUS_PY, {"EN_LEGACY37", "JA"})
+    EN, JA = en["EN_LEGACY37"], en["JA"]
+    u = extract(_CORPUS_PY, {"USER_CASES"})["USER_CASES"]
     USER = [(c[0], G9_OK if c[0] == "G9" else c[1], c[2], c[3]) for c in u]
     print(f"语料：英语 {len(EN)} + 日语 {len(JA)} + 真实素材 {len(USER)}\n", flush=True)
 
