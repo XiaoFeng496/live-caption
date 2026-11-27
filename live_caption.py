@@ -839,8 +839,8 @@ TR_SYS = ("你是字幕翻译。把输入翻译成自然流畅的中文，只输
 TR_HYMT2 = "将以下文本翻译为简体中文，注意只需要输出翻译后的结果，不要额外解释：\n\n{}"
 
 # Index-Translate 的官方用法同样只有一条 user、不带 system；它的形状比 Hy-MT2 更严格：
-# 实测往 prompt 里追加「上文译文」会让它把上文当正文复读，
-# 所以它只能单句无状态地用。英语/拉丁语系走它，日语走 Hy-MT2（见 RouterTranslator）。
+# 实测往 prompt 里追加「上文译文」会让它把上文当正文复读，所以上文只能走多轮 messages
+# （见 Translator 里 self.multiturn 的分支）。英语/拉丁语系走它，日语走 Hy-MT2（见 RouterTranslator）。
 TR_INDEX = "请将以下文本翻译为简体中文，直接输出翻译结果，不要进行任何解释。\n\n{}"
 
 
@@ -1061,7 +1061,7 @@ class Translator:
 
     def __init__(self, server_exe, model, port=8802, ctx=2048, use_context=True,
                  timeout=20.0, sys_prompt=TR_SYS, max_tokens=100, style="qwen",
-                 glossary=None, remote=None):
+                 glossary=None, remote=None, ctx_form="sys", hist_ja=False):
         import subprocess, urllib.request, socket
         self.urllib = urllib.request
         # 本地请求一律直连：系统装了 HTTP 代理时 proxy_bypass('127.0.0.1') 仍为 False，
@@ -1083,11 +1083,42 @@ class Translator:
         #      延迟中位 112ms → 120ms（system 前缀变化只重算那几十个 token）。
         #   ③ Hy-MT2 官方模板不吃任何附加信息，保持不带。
         self.use_context = use_context
+        # 上下文形态（--tr-ctx-form），只影响 v1/v2/v3：qwen/index 的多轮是唯一能带上下文的形状，
+        # 不受这个开关影响。
+        #   sys   默认，历史挂在 system 尾巴（「倒数第N句的译文：…」）——下面注释里的实测数据都基于它；
+        #   multi 历史走多轮 messages（user=原文并按当前句同样格式包裹 / assistant=译文），
+        #         system 只留规则和术语表。
+        #   实测（Hy-MT3-1.8B / v3 / 贪心 / max_tokens 160 / -c 2048，英语 34 + 日语 15 + 用户素材 20）：
+        #     分数与延迟都持平：sys 英语 32/34、日语 14/15、88ms；multi 英语 32/34、日语 14/15、87ms。
+        #     用户素材 20 条里 10 条措辞不同，互有胜负——
+        #       multi 更自然：stick that on the credit card→「把那个刷信用卡上呗」、
+        #                     Go fuck yourself→「去你妈的」（第二人称更准）；
+        #       multi 更差：  I got the pills→「吃了药」（sys 是「拿到药丸了」）、
+        #                     wasp pricks 丢复数「你们这些」、how's it going→「怎么样」（sys「咋样」）、
+        #                     日语普遍多补句号（书面化）。
+        #     所以默认仍是 sys；multi 只是可选项，同一句在不同形态下会漂，不存在稳定赢家。
+        #   注：更早的实验（test/bench_ctx_form.py）里 multi 在「拿到药/保人名」上更好，生产落地后重测
+        #   复现不出这个差异 —— 说明这类多义句对上下文内容本身敏感，不能归因到形态。
+        #   none  等价 --no-tr-context。
+        self.ctx_form = ctx_form if use_context else "none"
         # 远程 Index（9B/35B-A3B）不能用「把上文拼进 user prompt」那套：实测 2B 14/20、
         # 9B 8/20、35B 5/20 会把上文原样复述出来；改多轮 messages 后三档都是 0/20。
-        # 本地 llama 上的 index 仍保持官方的单条 user（那边多轮没测过，不动）。
-        self.multiturn = use_context and (style == "qwen" or (remote is not None and style == "index"))
-        self.use_sys_ctx = use_context and style in ("v1", "v2", "v3")
+        # 本地 2B 也走多轮（2026-11-25 实测，test/bench_local_index_ab.py）：
+        #   英语 34 句 33/34 → 34/34；真实素材 20 条改善 5 退化 3
+        #   （script→处方、finally→终于、done for like ever→以后永远不干了、on the credit card
+        #     修好；G2 退化成「根本没法搞好关系」、WASP 双关更偏）；复述 0；代价每句 +34ms。
+        # 日语默认不进历史（见下方 hist 写入的 kana 过滤），纯日语流行为不变；
+        # 一旦 --tr-ctx-ja 打开，Index 与 Hy-MT2 一样会塌时间词（再来週→下周、先月末→下月底）。
+        self.multiturn = self.ctx_form != "none" and (
+            style in ("qwen", "index")
+            # multi 形态把 v1/v2/v3 也拉进多轮；hymt2 是官方单条 user 模板，不参与。
+            or (self.ctx_form == "multi" and style in ("v1", "v2", "v3")))
+        self.use_sys_ctx = self.ctx_form == "sys" and style in ("v1", "v2", "v3")
+        # 日语句子是否进历史（--tr-ctx-ja）。默认沿用旧结论「不进」：Hy-MT2 时代带 1 句掉到 12/15、
+        # 带 2 句 9/15。但 Hy-MT3 上重测（N0/N2/N4 都是 14/15，N1 的 13/15 是关键词假阴性），
+        # 且英日混播时英语 10/10 不受污染 —— 中英日混播想要连续上下文时可以显式打开。
+        # 注意这是实验脚本（test/bench_hist_window.py）的结论，生产链路只验证了入栈行为本身。
+        self.hist_ja = hist_ja
         self.sys_prompt = sys_prompt
         self.max_tokens = max_tokens
         # 额外采样参数，默认空 = 纯贪心（temperature 0）。只给对照实验用，
@@ -1157,8 +1188,9 @@ class Translator:
             pass
         return "other"
 
-    def translate(self, text):
-        import json
+    def translate(self, text, _depth=0, _no_hist=False):
+        """_depth/_no_hist 只给内部降级重试用：超上下文先清历史、再截断，最多两层，避免无限递归。"""
+        import json, urllib.error
         # 术语表按词条类型分流（实测结论）：
         #   拉丁词条（rack / blood money / 人名）→ 注入 system。5 种格式各 5 遍，10/10 命中、0 污染。
         #   中日文词条（再来週 / 先月末）→ 注入 system 会让 1.8B 输出韩语（"下下周의会议"），
@@ -1186,10 +1218,12 @@ class Translator:
             #   拼进 user prompt  2B 14/20、9B 8/20、35B 5/20 —— 不可用；
             #   多轮 messages     2B/9B/35B 均 0/20，且上下文确实生效（G2 补出 "with those people"、
             #                     V4 从「彻底完蛋了」纠正成「以后再也不做了」）。
-            # 本地 llama 上的 index 默认走单条 user（multiturn=False）。注意这不是因为本地
-            # 「不能」带上下文：实测本地 2B-Q4 用多轮 messages 同样 0/20 复述，与 API 三档一致。
-            # 保持单条 user 是因为 2B 带上下文的收益不稳（实测 G10 script→处方、V4 完蛋→以后不干
-            # 会变好，但 G2 会退化成「没法搞好关系」，G4a 血汗钱仍救不回来），不如不带。
+            # 本地 llama 上的 index 现在也走多轮（2026-11-25 起）。判定「认不认」的定向探针
+            # （test/bench_local_index_ctx_probe.py）：同一句配医疗/影视两段上文，译文分别落在
+            # 「脚本」/「剧本」，且 2 句医疗上文就能把 script 拽到「处方」——是真的读历史，
+            # 不是无害地忽略。净收益见 test/bench_local_index_ab.py：英语 33/34→34/34，
+            # 真实素材改善 5 退化 3，复述 0，+34ms。
+            # 仍未救回的：G4a 血汗钱（两版都译「真金白银」）、G2 会退化成「没法搞好关系」。
             # 注意：拉丁词条对它无效（塞不进 system），但中日文词条的预替换照样生效。
             msgs = []
             if self.multiturn and self.hist:
@@ -1223,12 +1257,18 @@ class Translator:
             if latin:
                 # 只注入本句命中的拉丁词条；放 system 末尾（离 user 最近），并声明优先于规则。
                 sysp += _glossary_block(latin)
+            wrap = TR_WRAP_V1 if styled else TR_WRAP_QWEN
             msgs = [{"role": "system", "content": sysp}]
-            if self.multiturn and self.prev:
+            if self.multiturn and styled and self.hist:
+                # multi 形态：历史成对送，形状与当前句完全一致（同样引号包裹），
+                # 这样模型看到的是「同样任务的前几轮」，而不是 system 里的一段说明。
+                for s, z in self.hist:
+                    msgs.append({"role": "user", "content": wrap.format(s)})
+                    msgs.append({"role": "assistant", "content": z})
+            elif self.multiturn and self.prev:
                 msgs.append({"role": "user", "content": self.prev[0]})
                 msgs.append({"role": "assistant", "content": self.prev[1]})
-            msgs.append({"role": "user",
-                         "content": (TR_WRAP_V1 if styled else TR_WRAP_QWEN).format(src)})
+            msgs.append({"role": "user", "content": wrap.format(src)})
         if self.remote is not None:
             # 远端只发 OpenAI 标准字段：cache_prompt / chat_template_kwargs 是 llama.cpp 私有扩展，
             # 发给别的服务端要么被忽略要么被校验拒绝。UA 必须带——默认的 Python-urllib/3.12
@@ -1248,8 +1288,37 @@ class Translator:
             body = json.dumps(payload).encode()
             headers = {"Content-Type": "application/json"}
         req = self.urllib.Request(self.url + "/v1/chat/completions", data=body, headers=headers)
-        with self.op.open(req, timeout=self.timeout) as r:
-            out = json.loads(r.read().decode())
+        try:
+            with self.op.open(req, timeout=self.timeout) as r:
+                out = json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            # 上下文装不下时 llama-server 直接返回 400（build 12110 已无 context-shift，
+            # 不会自动丢弃旧历史），远端 API 同理会拒。字幕场景宁可少翻也不能整句空白，
+            # 故两级降级：
+            #   ① 清空历史重试——多轮形态的 prompt 里历史只占一小部分，清掉基本就够；
+            #   ② 仍超就按 400 回传的 token 数等比截断原文，只翻前半段并打日志。
+            detail = ""
+            if e.code == 400:
+                try:
+                    detail = e.read().decode("utf-8", "replace")
+                except Exception:
+                    detail = ""
+            if e.code != 400 or "exceed_context_size" not in detail or _depth >= 2:
+                raise
+            if self.hist or self.prev:
+                self.hist, self.prev = [], None
+                print(f"翻译上下文超限，清空历史重试（{len(text)} 字）", flush=True)
+                return self.translate(text, _depth + 1)
+            m1 = re.search(r'"n_prompt_tokens"\s*:\s*(\d+)', detail)
+            m2 = re.search(r'"n_ctx"\s*:\s*(\d+)', detail)
+            if m1 and m2:
+                budget = max(int(m2.group(1)) - self.max_tokens - 32, 64)
+                keep = int(len(text) * budget / max(int(m1.group(1)), 1) * 0.95)
+                if 20 <= keep < len(text):
+                    print(f"翻译文本超出上下文（{m1.group(1)}/{m2.group(1)} tokens），"
+                          f"截断 {len(text)}→{keep} 字符重试", flush=True)
+                    return self.translate(text[:keep], _depth + 1, True)
+            raise
         zh = _clean_tr(out["choices"][0]["message"]["content"])
         if _untranslated(zh, text):
             return ""
@@ -1259,14 +1328,19 @@ class Translator:
             g = self.glossary
             self.glossary = []
             try:
-                return self.translate(text)
+                return self.translate(text, _depth, _no_hist)
             finally:
                 self.glossary = g
-        self.prev = (text, zh)
-        # 只留最近两句，再多会把规则挤掉；日语不进历史（见上方注释），
-        # 免得中英日混播时把日语译文塞进英语句子的上下文里。
-        if not _has_kana(text):
-            self.hist = (self.hist + [(text, zh)])[-2:]
+        if not _no_hist:
+            # 超长句不进历史：多半是 VAD 没断开的整段，塞进去会挤占后续请求的窗口，
+            # 而且这种段落对下一句的术语/人称参考价值很低。截断重试（_no_hist）同样不写，
+            # 否则会把被砍过的残句当成上下文。
+            self.prev = (text, zh)
+            # 只留最近两句，再多会把规则挤掉；日语默认不进历史（见上方注释），
+            # 免得中英日混播时把日语译文塞进英语句子的上下文里（--tr-ctx-ja 可放开）。
+            # 实测窗口：N=0/1 英语 31、N=2 起 32 且 N≥2 后不再增长，延迟却每句 +7~8ms。
+            if len(text) <= 200 and (self.hist_ja or not _has_kana(text)):
+                self.hist = (self.hist + [(text, zh)])[-2:]
         return zh
 
     def warmup(self):
@@ -1626,6 +1700,7 @@ def run_asr(args, sink, stop, status=None):
             if args.tr_model or getattr(args, "tr_model_en", None):
                 print("  提示：--tr-model / --tr-model-en 只对本地后端有效，在线模式已忽略。", flush=True)
             tr = Translator(None, "", use_context=args.tr_context, style=style, glossary=gl,
+                            ctx_form=args.tr_ctx_form, hist_ja=args.tr_ctx_ja,
                             remote={"url": args.tr_api_url, "model": args.tr_api_model,
                                     "key": args.tr_api_key, "timeout": args.tr_api_timeout})
             tr.warmup()
@@ -1668,7 +1743,8 @@ def run_asr(args, sink, stop, status=None):
                           f"只能靠预替换：人名/单词词条有效，多词短语会被跳过。"
                           f"要完整效果请配 --tr-style v3。", flush=True)
             tr = Translator(srv, trm, args.tr_port, args.tr_ctx, use_context=args.tr_context,
-                            style=style, glossary=gl)
+                            style=style, glossary=gl,
+                            ctx_form=args.tr_ctx_form, hist_ja=args.tr_ctx_ja)
             tr.warmup()
 
             # --tr-model-en：再起一个模型专供英语/拉丁语系，按句子书写系统分流（见 RouterTranslator）。
@@ -1680,10 +1756,12 @@ def run_asr(args, sink, stop, status=None):
                 else:
                     en_style = _style_for(en_model)
                     print(f"加载英语翻译模型 {os.path.basename(en_model)} …", flush=True)
+                    # index 现在也吃上下文（多轮），别再按风格关掉，否则和主模型行为不一致
                     tr_en = Translator(srv, en_model, args.tr_port + 1, args.tr_ctx,
-                                       use_context=args.tr_context and en_style != "index",
+                                       use_context=args.tr_context,
                                        style=en_style,
-                                       glossary=gl if en_style != "index" else None)
+                                       glossary=gl if en_style != "index" else None,
+                                       ctx_form=args.tr_ctx_form, hist_ja=args.tr_ctx_ja)
                     tr_en.warmup()
                     tr = RouterTranslator(tr, tr_en)
 
@@ -2039,9 +2117,16 @@ def main():
                          "# 开头为注释。只在句子命中该词条时才注入，用来钉住人名/角色名/专有名词"
                          "和固定俚语。只对走 system 的风格（qwen/v1/v2/v3）生效")
     ap.add_argument("--tr-ctx", type=int, default=2048, help="翻译模型上下文长度")
+    ap.add_argument("--tr-ctx-form", default="sys", choices=["sys", "multi", "none"],
+                    help="上下文喂法（只影响 --tr-style v1/v2/v3；qwen/index 恒为多轮）。"
+                         "sys=默认，历史挂在 system 尾巴；multi=历史走多轮 messages，system 只留规则"
+                         "（实测分数持平、延迟持平，细节互有胜负，见 Translator 注释）；none=不带历史")
+    ap.add_argument("--tr-ctx-ja", action="store_true", dest="tr_ctx_ja",
+                    help="让日语句子也进历史（默认不进）。Hy-MT2 上带上下文会退化，"
+                         "Hy-MT3 实测不再退化；中英日混播想让上下文连续时打开")
     ap.add_argument("--no-tr-context", dest="tr_context", action="store_false",
-                    help="关闭上下文（默认开：本地风格在 system 里挂最近两句译文，在线 index 则走多轮 "
-                         "messages，用来对齐术语/人称/语气。关掉省约 20ms，但「血钱→血汗钱」"
+                    help="关闭上下文（默认开：本地风格在 system 里挂最近两句译文，index 则走多轮 "
+                         "messages，用来对齐术语/人称/语气。关掉省约 35ms，但「血钱→血汗钱」"
                          "「script→处方」这类依赖上文的地方会退回去）")
     ap.add_argument("--tr-pair", action="store_true",
                     help="原文与译文成对冻结：整对等译文好了才一起切换，上下行永远是同一句；"
