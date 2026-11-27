@@ -840,7 +840,7 @@ TR_HYMT2 = "将以下文本翻译为简体中文，注意只需要输出翻译�
 
 # Index-Translate 的官方用法同样只有一条 user、不带 system；它的形状比 Hy-MT2 更严格：
 # 实测往 prompt 里追加「上文译文」会让它把上文当正文复读，所以上文只能走多轮 messages
-# （见 Translator 里 self.multiturn 的分支）。英语/拉丁语系走它，日语走 Hy-MT2（见 RouterTranslator）。
+# （见 Translator 里 self.multiturn 的分支）。英语/拉丁语系走它，日语走 Hy-MT3（见 RouterTranslator）。
 TR_INDEX = "请将以下文本翻译为简体中文，直接输出翻译结果，不要进行任何解释。\n\n{}"
 
 
@@ -849,7 +849,8 @@ TR_INDEX = "请将以下文本翻译为简体中文，直接输出翻译结果�
 # 删除（见 README 的模型选择表），所以不能把它们写死成默认值：否则裸跑 --translate 会直接
 # 跳过翻译，还提示去下载一个已经淘汰的模型。
 TR_DEFAULT_ORDER = (
-    "Hy-MT2-1.8B-Q4_K_M.gguf",          # 主打：日语最强、1.06GB、约 60-100ms/句
+    "Hy-MT3-1.8B-Q4_K_M.gguf",          # 主打：日语最强（14/15），1.35GB，比 MT2 多 202MiB 显存
+    "Hy-MT2-1.8B-Q4_K_M.gguf",          # 上代：日语 13/15，显存省一点，留着给老配置兜底
     "Index-Translate-2B-Q4_K_M.gguf",   # 英语最自然
     "Qwen3.8-4B-Q4_K_M.gguf",           # 质量优先，慢，且多约 1.5GB 显存
 )
@@ -1706,7 +1707,9 @@ def run_asr(args, sink, stop, status=None):
             tr.warmup()
         elif not os.path.isfile(trm):
             print(f"翻译模型不存在，已跳过翻译：{trm}\n"
-                  f"  往 models/ 放一个 gguf 即可，推荐 Hy-MT2-1.8B-Q4_K_M.gguf（1.06GB，日语+通用）：\n"
+                  f"  往 models/ 放一个 gguf 即可，推荐 Hy-MT3-1.8B-Q4_K_M.gguf（1.35GB，日语最强）：\n"
+                  f"  https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF\n"
+                  f"  显存紧可退回 Hy-MT2-1.8B（1.06GB，少 202MiB）：\n"
                   f"  https://huggingface.co/tencent/HY-MT2.0-1.8B-GGUF\n"
                   f"  或者不下载模型，直接走在线：--translate --tr-api index\n", flush=True)
         else:
@@ -1716,10 +1719,13 @@ def run_asr(args, sink, stop, status=None):
             srv = args.llama_server or find_llama_server(here)
 
             def _style_for(path):
-                """按模型自动选提示词形状：Index 认官方单条 user，Hy-MT2 认一句话指令，其余走 qwen。"""
+                """按模型自动选提示词形状：Index 认官方单条 user，Hy-MT2 认一句话指令，
+                Hy-MT3 认 v3 骨架（system+user 分离，内部再按假名分流日/英），其余走 qwen。"""
                 b = os.path.basename(path)
                 if "Index-Translate" in b:
                     return "index"
+                if "Hy-MT3" in b:
+                    return "v3"
                 return "hymt2" if "Hy-MT2" in b else "qwen"
 
             style = args.tr_style if args.tr_style in ("qwen", "hymt2", "v1", "v2", "v3", "index") else None
@@ -1727,7 +1733,7 @@ def run_asr(args, sink, stop, status=None):
             if "Index-Translate" in os.path.basename(trm) and style != "index":
                 print("提示：Index-Translate 是单条 user、无 system 的官方模板，"
                       f"{style} 不是它训练时的形状，建议 --tr-style index。", flush=True)
-            if style in ("v1", "v2", "v3") and "2B" in os.path.basename(trm) and "Hy-MT2" not in trm:
+            if style in ("v1", "v2", "v3") and "2B" in os.path.basename(trm) and "Hy-MT" not in trm:
                 print(f"提示：{style} 提示词不适合这个 2B 模型（长句会重复退化），"
                       f"建议换 4B 或去掉 --tr-style。", flush=True)
             gp = args.glossary
@@ -2085,13 +2091,14 @@ def main():
     ap.add_argument("--no-partial", action="store_true", help="只输出最终结果")
     ap.add_argument("--translate", action="store_true",
                     help="实时翻译成中文（默认本地小模型，免费离线；自动挑 models/ 里存在的那个，"
-                         "优先 Hy-MT2-1.8B。加 --tr-api index 改走在线免费 API，不需要本地模型）")
+                         "优先 Hy-MT3-1.8B。加 --tr-api index 改走在线免费 API，不需要本地模型）")
     ap.add_argument("--tr-model", default=None,
-                    help="翻译模型 gguf 路径（默认按 Hy-MT2-1.8B > Index-Translate-2B > Qwen3.8-4B "
-                         "的顺序挑一个 models/ 里存在的；提示词风格按模型名自动选）")
+                    help="翻译模型 gguf 路径（默认按 Hy-MT3-1.8B > Hy-MT2-1.8B > Index-Translate-2B "
+                         "> Qwen3.8-4B 的顺序挑一个 models/ 里存在的；提示词风格按模型名自动选）")
     ap.add_argument("--tr-style", default=None,
                     choices=["auto", "qwen", "hymt2", "v1", "v2", "v3", "index"],
-                    help="翻译提示词风格：默认按模型名自动判断（Hy-MT2→hymt2，Index→index，其他→qwen）；"
+                    help="翻译提示词风格：默认按模型名自动判断（Hy-MT3→v3，Hy-MT2→hymt2，"
+                         "Index→index，其他→qwen）；"
                          "v3=推荐（v2 的中英日平衡版：英语习语/技术行话更准，日语不退化）；"
                          "v2=日语调优版，英语技术词会翻错（ship→发货）；"
                          "v1=v2 的前身，仅留作对照。v1/v2/v3 都别配 2B 的 Qwen（长句会重复退化）")

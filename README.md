@@ -20,7 +20,7 @@
 
 | | 原版 | 本改版 |
 |---|---|---|
-| 翻译 | 没有 | 独立翻译小模型（Hy-MT2-1.8B / Index-Translate-2B / Qwen3.8-4B，自动挑 models 里现存的那个），悬浮窗原文 + 译文双行，`--translate` 打开 |
+| 翻译 | 没有 | 独立翻译小模型（Hy-MT3-1.8B / Hy-MT2-1.8B / Index-Translate-2B / Qwen3.8-4B，自动挑 models 里现存的那个），悬浮窗原文 + 译文双行，`--translate` 打开 |
 | 语言 | `language X<asr_text>` 塞在提示词里，事后按标签过滤 | 改成 **末位 assistant 前缀**强制；`--lang` 严格丢句，新增 `--lang-hint`（只钉不丢） |
 | 切句 | 纯 Silero VAD 决定这一窗要不要 | 起句「能量门控 or VAD」保召回，收句优先 VAD、命中率不够才回退能量；另加 AGC / pre-roll / 碎片地板 / 垃圾句过滤 |
 | 悬浮窗 | 整窗一起 `-alpha`（字和黑底一起变淡），文字走 Tk 的 ClearType | 双层窗口：文字层抠底后**永远不透明**，只有独立黑底板受 `--alpha` 控制，**Ctrl+滚轮**实时调；文字改用 Pillow 灰度 AA + 描边渲染 |
@@ -183,23 +183,25 @@ VAD 逐帧概率中位数只有 0.099，一半以上的帧概率低于 0.1——
 > 英语音频更是无论怎么提示都只输出英文。唯一像是"翻译"的现象是 system 里挂着中文上一句时吐出中文，
 > 但那是把上一句**原样复读**（`美咲、美雪她怎么还不回来？` 与上下文逐字相同），不是译文；
 > 偶尔出现的英文意译是语种漂移的副产物，不可控也不完整（`今天也赢点` / `什么什么的？`）。
-> 同一句交给 Hy-MT2-1.8B 是 `嗯。是啊，今天天气也真好。很高兴。`。所以翻译必须独立模型。
+> 同一句交给 Hy-MT3-1.8B 是 `嗯。是啊，今天天气也真好。很高兴。`。所以翻译必须独立模型。
 
 按你的直播语种挑：
 
 | 场景 | 脚本 | 常驻模型 | 整卡显存（含桌面基线） |
 |---|---|---|---|
-| 日语为主、偶尔英文 | `start-local-日英混合翻译.bat` | Hy-MT2-1.8B + Index-Translate-2B | 7047 MiB（剩 911） |
-| 纯日语 | `start-local-日语翻译.bat` | Hy-MT2-1.8B | 5638 MiB（剩 2320） |
+| 日语为主、偶尔英文 | `start-local-日英混合翻译.bat` | Hy-MT3-1.8B + Index-Translate-2B | 7249 MiB（剩 709） |
+| 纯日语 | `start-local-日语翻译.bat` | Hy-MT3-1.8B | 5840 MiB（剩 2118） |
 | 纯英语 | `start-local-英语翻译.bat` | Index-Translate-2B | 5859 MiB（剩 2100） |
 | 显存紧 / 想用更大模型 | `start-online-9B.bat` | 无（在线 Index-Translate-9B） | 约 2693 MiB（只剩 ASR） |
 
-拆分（增量）：ASR 2693 / Hy-MT2-1.8B 1188 / Index-Translate-2B 1409 MiB。
+拆分（增量）：ASR 2693 / Hy-MT3-1.8B 1390 / Index-Translate-2B 1409 MiB。
+MT3 的 1390 = MT2 的 1188 + 202：2026-11-26 同批实测（都是 `-c 2048`）MT3 1571 vs MT2 1369 MiB，只把 +202 的差值挪到旧基线上。
 把英语模型的 ctx 从 2048 降到 512 只省 7 MiB——KV 不是开销大头，别白折腾。
 
-- **日语**：Hy-MT2-1.8B 明显更好（15 句 13 对 vs Index 10 对）。`彼は顔が広い`、`再来週`、`先月末` 这类语用题 Index 会翻错。
-- **英语**：两者关键词命中率同为 94%，但 Index 的习语更地道（`Nothing like…`、`piece of cake`、`arm and a leg`），脏话也不净化。
-- **本地 Index 默认不带上下文**：把上文拼进 user prompt 会被当正文复读（本地 2B 11/20、API 2B 14/20、9B 8/20、35B 5/20）。改多轮 `messages` 就没问题（四个配置都是 0/20），但 2B 靠上下文收益不稳——`script→处方`、`done for like ever→以后不干了` 会变好，`good enough with those people` 反而退化成「没法搞好关系」——所以本地仍保持单条 user；在线 9B/35B 则默认多轮。
+- **日语**：Hy-MT3-1.8B 最好（15 句 14 对，MT2 是 13 对，Index 10 对）。`彼は顔が広い`、`再来週`、`先月末` 这类语用题 Index 会翻错。
+- **英语**：Index 带上多轮上下文后 34/34（Hy-MT3 v3 是 32/34），且习语更地道（`Nothing like…`、`piece of cake`、`arm and a leg`），脏话也不净化。
+- **Index 的上下文只能走多轮 messages**：把上文拼进 user prompt 会被当正文复读（本地 2B 11/20、API 2B 14/20、9B 8/20、35B 5/20），改多轮后四个配置都是 0/20。本地 2B 已于 2026-11-25 默认打开多轮：英语 33/34→34/34，真实素材 20 条改善 5（`script→处方`、`finally→终于`、`done for like ever→以后永远不干了`）退化 3（`good enough with those people→根本没法搞好关系`），代价每句 +34ms，复述 0。
+- **日语不进历史**：默认只把非假名句子写进历史，所以纯日语流行为不变；`--tr-ctx-ja` 打开后 Hy-MT3 与 Index 都会塌时间词（`再来週→下周`、`先月末→下月底`）。
 - 超过 40 词的长句会明显变慢：Hy 约 290ms、Index 约 340ms、4B 约 600~700ms（短句是 110/115/250ms）。
 
 ## 在线翻译（--tr-api index，不占显存）
